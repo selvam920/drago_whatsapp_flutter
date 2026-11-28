@@ -104,9 +104,25 @@ class WppEvents {
       }
     }
 
-    if (connectionEvent == null || connectionEventStreamController.isClosed) {
+    if (connectionEvent == null) return;
+    emit(connectionEvent);
+  }
+
+  ConnectionEvent? _last;
+
+  /// Every connection event goes out here. A logout or connected that only
+  /// repeats the last event is dropped: wa-js's own conn.logout and the
+  /// link check (or an explicit logout) both report the same unlink, and
+  /// conn.main_ready and the link check the same return -- apps showed
+  /// "logged out" twice and restarted things twice.
+  void emit(ConnectionEvent event) {
+    if (connectionEventStreamController.isClosed) return;
+    if (event == _last &&
+        (event == ConnectionEvent.logout ||
+            event == ConnectionEvent.connected)) {
       return;
     }
-    connectionEventStreamController.add(connectionEvent);
+    _last = event;
+    connectionEventStreamController.add(event);
   }
 }

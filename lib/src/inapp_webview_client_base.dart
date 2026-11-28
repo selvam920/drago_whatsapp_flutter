@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -26,7 +27,38 @@ abstract class InAppWebViewClientBase implements WpClientInterface {
 
   @override
   Future injectJs(String content) async {
-    await evaluateJs(content, tryPromise: false);
+    // wa-js is ~550 KB: a slow Android box takes a while to parse it.
+    await _evaluateSync(content, null, const Duration(seconds: 90));
+  }
+
+  /// A plain (non-promise) evaluation never waits longer than this. A page
+  /// that stopped answering (Android killed the renderer, WebView2 froze
+  /// after sleep) used to hang the caller -- and with it every send queued
+  /// behind it -- for good.
+  static const Duration syncEvalTimeout = Duration(seconds: 30);
+
+  Future<dynamic> _evaluateSync(
+    String source,
+    String? methodName,
+    Duration timeout,
+  ) async {
+    final dynamic result;
+    try {
+      result = await (controller?.evaluateJavascript(source: source) ??
+              Future<dynamic>.value())
+          .timeout(timeout);
+    } on TimeoutException {
+      WhatsappLogger.log("${methodName ?? 'evaluateJs'}_Timeout");
+      throw WhatsappException(
+        message: 'WhatsApp Web did not answer in ${timeout.inSeconds}s',
+        details: methodName,
+        exceptionType: WhatsappExceptionType.timeout,
+      );
+    }
+    if (methodName?.isNotEmpty == true) {
+      WhatsappLogger.log("${methodName}_Result : $result");
+    }
+    return result;
   }
 
   @override
@@ -37,11 +69,7 @@ abstract class InAppWebViewClientBase implements WpClientInterface {
     bool forceJsonParseResult = false,
   }) async {
     if (!tryPromise) {
-      final result = await controller?.evaluateJavascript(source: source);
-      if (methodName?.isNotEmpty == true) {
-        WhatsappLogger.log("${methodName}_Result : $result");
-      }
-      return result;
+      return _evaluateSync(source, methodName, syncEvalTimeout);
     }
 
     final String functionBody = "return await $source;";
@@ -224,6 +252,10 @@ abstract class InAppWebViewClientBase implements WpClientInterface {
       (function() {
           window.onCustomEvent = (eventName, data) => window.drago_inappwebview.callHandler('onCustomEvent', {type: eventName, data: data});
           if (window.__dragoCustomEvents) return;
+          // One flag per event: a WPP.on that throws half way must not make
+          // the retry register the earlier events twice (each would then
+          // fire twice).
+          const done = window.__dragoCustomEventDone = window.__dragoCustomEventDone || {};
           const events = [
             '${WhatsappEvent.connauthenticated}',
             '${WhatsappEvent.connlogout}',
@@ -233,13 +265,15 @@ abstract class InAppWebViewClientBase implements WpClientInterface {
             '${WhatsappEvent.connrequireauth}'
           ];
           events.forEach(event => {
+            if (done[event]) return;
             window.WPP.on(event, () => {
               window.onCustomEvent("connectionEvent", event);
             });
+            done[event] = true;
           });
 
           // Specific listener for QRCode Change
-          window.WPP.on('${WhatsappEvent.connauthcodechange}', async () => {
+          if (!done.qr) window.WPP.on('${WhatsappEvent.connauthcodechange}', async () => {
             try {
               const canvas = document.querySelector('canvas');
               if (!canvas) return;
@@ -253,6 +287,7 @@ abstract class InAppWebViewClientBase implements WpClientInterface {
                // ignore
             }
           });
+          done.qr = true;
           // Set last: a WPP.on that throws half way (WPP not quite ready after
           // a reload) must leave the next restoreListeners free to try again.
           window.__dragoCustomEvents = true;

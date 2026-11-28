@@ -114,3 +114,13 @@
 
 * Android: `DragoWhatsappFlutter.setProxy` sends WhatsApp Web through a proxy (with Basic proxy auth) -- for an app bound to a Wi-Fi without internet while mobile data has it.
 * A linked computer starts faster: once wa-js reports the chat screen loaded, the start is done (no 10 s wait for the sync); chat-screen checks every 400 ms instead of every second; no 200 ms pause before them. A new login keeps its full wait.
+
+## 0.3.5
+
+* A page that stops answering can no longer hang every send: plain evaluations time out after 30 s (wa-js injection 90 s), and the shared re-injection carries its own time limit.
+* One check before a send (wa-js ready and configured, linked, online) instead of two or three. A send while WhatsApp is offline is refused before it is queued (`clientNotConnected`), so the app retries once instead of WhatsApp sending it late and the app sending it again.
+* A bridge error during a send (page reloading, renderer gone) is a `timeout` ("may still arrive"), not a failure to resend.
+* File sends: success only once WhatsApp's server has the file (ack 1+) or the send itself says so -- no longer on the first sight of the uploading message; an unconfirmed file is a `timeout`. The answer comes straight back over the bridge (polls of 250 ms in the page, none fixed), and a page that reloaded mid-send fails within seconds instead of 130 s. The file is encoded chunk by chunk from the bytes (no whole-file base64 copy). Success without a found message keeps WhatsApp's id when it gave one.
+* Contact cards, locations, polls, forwards and catalog sends re-inject wa-js first, answer in plain fields and time out instead of hanging.
+* wa-js configuration runs in one evaluation ending with `__dragoConfigured`; the readiness check needs it. A resolve that failed for want of a connection says "offline", not "Not on WhatsApp".
+* A repeated `logout` or `connected` event is dropped; listeners are registered once each even after a half-failed attempt; the link check backs off (up to ~5 min) on a page that keeps not answering.

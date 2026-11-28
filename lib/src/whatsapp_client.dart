@@ -58,6 +58,9 @@ class WhatsappClient {
   /// Checks in a row that got no answer from the page.
   int _failedChecks = 0;
 
+  /// Ticks left to skip while the page stays broken (see [_checkLink]).
+  int _skipTicks = 0;
+
   /// After this many unanswered checks the browser counts as dead.
   static const int maxFailedChecks = 3;
 
@@ -79,6 +82,10 @@ class WhatsappClient {
   /// so the app can restart the browser instead of waiting forever.
   Future<void> _checkLink() async {
     if (_checking || _watchdog == null) return;
+    if (_skipTicks > 0) {
+      _skipTicks--;
+      return;
+    }
     _checking = true;
     try {
       if (!isConnected) {
@@ -109,10 +116,15 @@ class WhatsappClient {
           _reportDown('browser not running');
         } else if (_failedChecks >= maxFailedChecks) {
           _reportDown('page not answering');
+          // Every check on a broken page re-injects ~550 KB of wa-js and
+          // waits up to a minute and a half: space them out (45 s up to
+          // about 5 min) until the page answers or the app restarts it.
+          _skipTicks = (_failedChecks - maxFailedChecks + 1).clamp(1, 6);
         }
         return;
       }
       _failedChecks = 0;
+      _skipTicks = 0;
       if (state == WppLinkState.loggedOut && _wasLinked) {
         // Deduped in reportLogout, together with ensureReady's own report.
         await WppConnect.reportLogout(wpClient);
@@ -144,10 +156,7 @@ class WhatsappClient {
     _emit(ConnectionEvent.disconnected);
   }
 
-  void _emit(ConnectionEvent event) {
-    final controller = _wppEvents.connectionEventStreamController;
-    if (!controller.isClosed) controller.add(event);
-  }
+  void _emit(ConnectionEvent event) => _wppEvents.emit(event);
 
   /// To list to any event from WPP
   /// Get event name from [WhatsappEvent]

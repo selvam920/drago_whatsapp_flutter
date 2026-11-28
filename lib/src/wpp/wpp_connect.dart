@@ -36,14 +36,64 @@ class WppConnect {
   static Future<void> ensureReady(WpClientInterface wpClient) {
     final running = _ensuring[wpClient];
     if (running != null) return running;
-    final run = _ensureReady(wpClient);
+    // The timeout sits inside the shared future: a page that stops answering
+    // must release every waiting send, not hold them all for good.
+    final run = _ensureReady(wpClient).timeout(_readyTimeout,
+        onTimeout: () => throw const WhatsappException(
+              exceptionType: WhatsappExceptionType.clientNotConnected,
+              message: 'WhatsApp Web is not answering. '
+                  'Restart WhatsApp in WhatsApp settings.',
+            ));
     _ensuring[wpClient] = run;
     return run.whenComplete(() => _ensuring[wpClient] = null);
   }
 
+  /// The longest a re-injection may take (wa-js download or parse, page
+  /// load, WPP ready) before the send fails.
+  static const Duration _readyTimeout = Duration(seconds: 100);
+
+  /// One round trip before every send: wa-js present, configured and ready,
+  /// and the link state -- was two to three separate evaluations.
+  static const String _preflightJs = """(function() {
+    try {
+      var W = window.WPP;
+      if (typeof W === 'undefined' || !W.isReady || !W.chat || !W.conn ||
+          !window.__dragoConfigured) return 'gone';
+      if (!W.conn.isAuthenticated()) return 'out';
+      if (typeof W.conn.isOnline === 'function' &&
+          W.conn.isOnline() === false) return 'offline';
+      return 'ok';
+    } catch (e) { return 'gone'; }
+  })()""";
+
   static Future<void> _ensureReady(WpClientInterface wpClient) async {
-    await ensureInjected(wpClient);
-    if (await linkState(wpClient) == WppLinkState.loggedOut) {
+    if (!wpClient.isConnected()) {
+      throw const WhatsappException(
+        exceptionType: WhatsappExceptionType.clientNotConnected,
+        message:
+            'WhatsApp is not connected. Reconnect it in WhatsApp settings.',
+      );
+    }
+    var state = _parseLinkState(await wpClient.evaluateJs(
+      _preflightJs,
+      tryPromise: false,
+    ));
+    if (state == WppLinkState.gone) {
+      await ensureInjected(wpClient);
+      state = await linkState(wpClient);
+    }
+    if (state == WppLinkState.offline) {
+      // Linked, but the connection is down. WhatsApp Web would queue the
+      // message and send it whenever the link comes back -- while the send
+      // waited out its timeout and the app, told "failed", sent it again.
+      // Refuse before anything is queued, so the app can retry cleanly.
+      throw const WhatsappException(
+        exceptionType: WhatsappExceptionType.clientNotConnected,
+        message: 'WhatsApp is offline (no internet on this computer, or the '
+            'phone is unreachable). The message was not sent.',
+      );
+    }
+    if (state == WppLinkState.loggedOut) {
       // WhatsApp unlinked this device (phone offline ~14 days, removed
       // under Linked devices, a security check). Tell the app, so it shows
       // the QR again, and fail the send in plain words.
@@ -66,7 +116,11 @@ class WppConnect {
   static Future<void> ensureInjected(WpClientInterface wpClient) {
     final running = _injecting[wpClient];
     if (running != null) return running;
-    final run = _ensureInjected(wpClient);
+    final run = _ensureInjected(wpClient).timeout(_readyTimeout,
+        onTimeout: () => throw const WhatsappException(
+              exceptionType: WhatsappExceptionType.failedToConnect,
+              message: 'Timed out putting wa-js back on WhatsApp Web',
+            ));
     _injecting[wpClient] = run;
     return run.whenComplete(() => _injecting[wpClient] = null);
   }
@@ -83,7 +137,7 @@ class WppConnect {
     }
     final ok = await wpClient.evaluateJs(
       "typeof window.WPP !== 'undefined' && !!window.WPP.isReady && "
-      "!!window.WPP.chat;",
+      "!!window.WPP.chat && !!window.__dragoConfigured;",
       tryPromise: false,
     );
     if (ok == true || ok?.toString() == 'true') return;
@@ -131,16 +185,18 @@ class WppConnect {
         })()""",
         tryPromise: false,
       );
-      return switch (r?.toString()) {
+      return _parseLinkState(r);
+    } catch (_) {
+      return WppLinkState.gone;
+    }
+  }
+
+  static WppLinkState _parseLinkState(dynamic r) => switch (r?.toString()) {
         'ok' => WppLinkState.linked,
         'out' => WppLinkState.loggedOut,
         'offline' => WppLinkState.offline,
         _ => WppLinkState.gone,
       };
-    } catch (_) {
-      return WppLinkState.gone;
-    }
-  }
 
   /// Sends a connection event ([ConnectionEvent] name) through the normal
   /// event path.
@@ -381,72 +437,65 @@ class WppConnect {
     WhatsappLogger.log("WPP initialized and configured");
   }
 
+  /// One evaluation, ending with `window.__dragoConfigured`: a config step
+  /// that threw half way used to leave a ready WPP without the resolver, and
+  /// the readiness check never noticed.
   static Future<void> _configureWpp(
     WpClientInterface wpClient, {
     Map<String, dynamic>? config,
     bool autoTakeover = true,
   }) async {
-    // Enable automatic chat creation when sending messages to new numbers
-    await wpClient.evaluateJs(
-      "window.WPP.chat.defaultSendMessageOptions.createChat = true;",
-      tryPromise: false,
-    );
-    // Ensure connection stays alive
-    await wpClient.evaluateJs(
-      "window.WPP.conn.setKeepAlive(true);",
-      tryPromise: false,
-    );
-    // WhatsApp now addresses people by LID. Sending to number@c.us for a
-    // number this session never looked up fails with "No LID for user", so
-    // every send resolves the number first: the lookup returns (and caches)
-    // the LID, and a number without WhatsApp fails with a clear message.
+    final custom = StringBuffer();
+    if (config != null) {
+      for (final entry in config.entries) {
+        custom.writeln("W.config[${jsonEncode(entry.key)}] = "
+            "${jsonEncode(entry.value)};");
+      }
+    }
     await wpClient.evaluateJs(
       '''
-      window.__dragoResolve = async function(id) {
-        if (!id || typeof id !== 'string' || !id.endsWith('@c.us')) return id;
-        var query = window.WPP.contact.queryWidExists || window.WPP.contact.queryExists;
-        var found = await query(id);
-        if (!found) {
-          throw new Error('Not on WhatsApp: ' + id.replace('@c.us', ''));
-        }
-        var lid = found.lid ? (found.lid._serialized || String(found.lid)) : null;
-        var wid = found.wid ? (found.wid._serialized || String(found.wid)) : null;
-        return lid || wid || id;
-      };
-      ''',
-      tryPromise: false,
-    );
-    // Set custom bot identifier
-    await wpClient.evaluateJs(
-      "window.WPP.config.poweredBy = 'Whatsapp-Bot-Flutter';",
-      tryPromise: false,
-    );
-
-    if (autoTakeover) {
-      await wpClient.evaluateJs(
-        '''
-        if (typeof window.WPP !== 'undefined' && !window.__dragoTakeover) {
+      (function() {
+        var W = window.WPP;
+        // Enable automatic chat creation when sending messages to new numbers
+        W.chat.defaultSendMessageOptions.createChat = true;
+        // Ensure connection stays alive
+        W.conn.setKeepAlive(true);
+        // WhatsApp now addresses people by LID. Sending to number@c.us for a
+        // number this session never looked up fails with "No LID for user",
+        // so every send resolves the number first: the lookup returns (and
+        // caches) the LID, and a number without WhatsApp fails clearly.
+        window.__dragoResolve = async function(id) {
+          if (!id || typeof id !== 'string' || !id.endsWith('@c.us')) return id;
+          var query = window.WPP.contact.queryWidExists || window.WPP.contact.queryExists;
+          var found = await query(id);
+          if (!found) {
+            // A lookup that failed for want of a connection is not "no
+            // WhatsApp": say so instead of marking a real customer.
+            var conn = window.WPP.conn;
+            if (conn && typeof conn.isOnline === 'function' && conn.isOnline() === false) {
+              throw new Error('WhatsApp is offline, could not look up ' + id.replace('@c.us', ''));
+            }
+            throw new Error('Not on WhatsApp: ' + id.replace('@c.us', ''));
+          }
+          var lid = found.lid ? (found.lid._serialized || String(found.lid)) : null;
+          var wid = found.wid ? (found.wid._serialized || String(found.wid)) : null;
+          return lid || wid || id;
+        };
+        W.config.poweredBy = 'Whatsapp-Bot-Flutter';
+        if (${jsonEncode(autoTakeover)} && !window.__dragoTakeover) {
           window.__dragoTakeover = true;
           // Handle session takeover automatically
-          window.WPP.on('conn.takeover', () => {
+          W.on('conn.takeover', function() {
             console.log('Takeover detected, taking back control...');
             window.WPP.conn.takeover();
           });
         }
-        ''',
-        tryPromise: false,
-      );
-    }
-
-    // Apply custom configs
-    if (config != null) {
-      for (var entry in config.entries) {
-        await wpClient.evaluateJs(
-          "window.WPP.config[${jsonEncode(entry.key)}] = ${jsonEncode(entry.value)};",
-          tryPromise: false,
-        );
-      }
-    }
+        $custom
+        window.__dragoConfigured = true;
+      })();
+      ''',
+      tryPromise: false,
+    );
   }
 
   /// Polled every [_readyPoll] (it was once a second plus a fixed second

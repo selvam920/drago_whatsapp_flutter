@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:drago_whatsapp_flutter/whatsapp_bot_platform_interface.dart';
 
 class WppChat {
@@ -52,6 +53,7 @@ class WppChat {
     // bridge loses it, and a JS error comes back as its message instead of
     // an anonymous null.
     final resultKey = _uniqueKey('__wpp_text_result');
+    dynamic raw;
     final source = '''(async function() {
         var out;
         try {
@@ -75,37 +77,14 @@ class WppChat {
           out = {ok: false, error: err ? (err.message || String(err)) : 'Unknown error'};
         }
         out = JSON.stringify(out);
+        // Kept a while for a bridge that lost the answer, then dropped by
+        // the page itself (was one more round trip after every send).
         window['$resultKey'] = out;
+        setTimeout(function() { delete window['$resultKey']; }, 120000);
         return out;
       })()''';
 
-    dynamic raw;
-    try {
-      try {
-        // WPP's sendTextMessage can hang on some WebView2 setups (the same
-        // msgs.on('add') that file sends had to bypass): never wait forever.
-        raw = await wpClient
-            .evaluateJs(source, methodName: "sendTextMessage")
-            .timeout(const Duration(seconds: 60));
-      } on TimeoutException {
-        raw = null;
-      }
-      if (raw == null || raw.toString().isEmpty || raw == 'null') {
-        raw = await wpClient.evaluateJs(
-          'window["$resultKey"]',
-          tryPromise: false,
-        );
-      }
-    } finally {
-      try {
-        await wpClient.evaluateJs(
-          'delete window["$resultKey"];',
-          tryPromise: false,
-        );
-      } catch (_) {
-        // Cleanup only: never hide the send's own error.
-      }
-    }
+    raw = await _runSend(source, "sendTextMessage", resultKey);
     if (raw == null || raw.toString().isEmpty || raw == 'null') {
       // No answer is not a refusal: it may still go. A timeout, so callers
       // say "check the chat" instead of resending it twice.
@@ -145,6 +124,83 @@ class WppChat {
       );
     }
     return Message.parse(parsed['data']).firstOrNull;
+  }
+
+  static bool _isEmptyResult(dynamic raw) =>
+      raw == null || raw.toString().isEmpty || raw == 'null';
+
+  /// Runs a send script and returns its JSON answer, or null when none came.
+  /// The answer is read back from `window[resultKey]` when the bridge lost
+  /// it. A bridge error (page reloading mid-send, renderer gone) is not
+  /// WhatsApp refusing: the message may already be out, so it is a timeout
+  /// -- "check the chat" -- never a failure the app would resend.
+  Future<dynamic> _runSend(
+    String source,
+    String methodName,
+    String? resultKey, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    dynamic raw;
+    try {
+      // WPP's sends can hang on some WebView2 setups (the same
+      // msgs.on('add') that file sends had to bypass): never wait forever.
+      raw = await wpClient
+          .evaluateJs(source, methodName: methodName)
+          .timeout(timeout);
+    } on TimeoutException {
+      raw = null;
+    } catch (e) {
+      WhatsappLogger.log("$methodName bridge error: $e");
+      raw = null;
+    }
+    if (_isEmptyResult(raw) && resultKey != null) {
+      try {
+        raw = await wpClient.evaluateJs(
+          'window["$resultKey"]',
+          tryPromise: false,
+        );
+      } catch (_) {
+        raw = null;
+      }
+    }
+    return raw;
+  }
+
+  /// Sends other than text and files ([sendContactCard], [sendLocationMessage],
+  /// [forwardTextMessage], [sendCreatePollMessage], [sendCatalogMessage]):
+  /// wa-js put back first when a reload dropped it, an answer of plain
+  /// fields (WPP's own object is dropped by the Windows bridge, and a sent
+  /// message then looked failed), and a timeout instead of a hang.
+  Future<Message?> _sendSimple(String call, String methodName) async {
+    await WppConnect.ensureReady(wpClient);
+    final source = '''(async function() {
+        var out;
+        try {
+          var r = await $call;
+          var sendResult = r && r.sendMsgResult
+            ? (r.sendMsgResult.messageSendResult != null ? String(r.sendMsgResult.messageSendResult) : null)
+            : null;
+          out = {ok: true, sendResult: sendResult, data: r ? {
+            id: r.id != null ? String(r.id) : null,
+            ack: typeof r.ack === 'number' ? r.ack : null,
+            from: r.from != null ? String(r.from) : '',
+            to: r.to != null ? String(r.to) : ''
+          } : null};
+        } catch (err) {
+          out = {ok: false, error: err ? (err.message || String(err)) : 'Unknown error'};
+        }
+        return JSON.stringify(out);
+      })()''';
+    final raw = await _runSend(source, methodName, null);
+    if (_isEmptyResult(raw)) {
+      throw WhatsappException(
+        message: 'WhatsApp did not answer in time. It may still arrive -- '
+            'check the chat before sending again.',
+        details: methodName,
+        exceptionType: WhatsappExceptionType.timeout,
+      );
+    }
+    return _textSendResult(raw);
   }
 
   ///send file messages using [sendFileMessage]
@@ -235,7 +291,7 @@ class WppChat {
     } catch (_) {
       try {
         await wpClient.evaluateJs(
-          "delete window.__wpp_byte_chunks; delete window.__wpp_file_data; "
+          "delete window.__wpp_byte_chunks; "
           "Object.keys(window).forEach(function(k) { "
           "if (k.indexOf('__wpp_file_blob') === 0) delete window[k]; });",
           tryPromise: false,
@@ -262,7 +318,9 @@ class WppChat {
     Duration timeout = const Duration(seconds: 120),
   }) async {
     await WppConnect.ensureReady(wpClient);
-    String base64Image = base64Encode(fileBytes);
+    // A byte view, not a copy, of what the caller passed.
+    final Uint8List bytes =
+        fileBytes is Uint8List ? fileBytes : Uint8List.fromList(fileBytes);
     String mimeType = mimetype ?? getMimeType(fileType, fileName, fileBytes);
 
     final fileSizeKB = (fileBytes.length / 1024).toStringAsFixed(1);
@@ -295,16 +353,15 @@ class WppChat {
         ? jsonEncode(buttons.map((e) => e.toJson()).toList())
         : null;
 
-    // For large files, skip building the full data URI string in JS entirely.
-    // Instead, send raw base64 chunks and decode each to binary immediately.
-    // This avoids O(n²) string concatenation and reduces memory pressure.
+    // The file goes over in chunks, each base64-encoded from a view of the
+    // bytes: the whole file was once encoded into one Dart string (a third
+    // larger than the file) and then cut and copied again chunk by chunk.
+    // Each chunk is decoded straight into bytes on the page.
     final blobKey = _uniqueKey('__wpp_file_blob');
-    const int chunkSize = 2 * 1024 * 1024; // 2MB chunks (base64 chars)
-    // Ensure chunks align to 4-char base64 boundaries for valid atob()
-    const int alignedChunkSize = (chunkSize ~/ 4) * 4;
+    const int rawChunk = 1536 * 1024; // bytes per chunk; 2 MB of base64
 
-    if (base64Image.length > alignedChunkSize) {
-      final numChunks = (base64Image.length / alignedChunkSize).ceil();
+    if (bytes.length > rawChunk) {
+      final numChunks = (bytes.length / rawChunk).ceil();
       WhatsappLogger.log(
         "sendFileMessage: large file, injecting in $numChunks chunks",
       );
@@ -315,16 +372,12 @@ class WppChat {
         tryPromise: false,
       );
 
-      // Send each base64 chunk → decode to Uint8Array immediately
-      for (int i = 0; i < base64Image.length; i += alignedChunkSize) {
-        final end = (i + alignedChunkSize > base64Image.length)
-            ? base64Image.length
-            : i + alignedChunkSize;
-        final chunk = base64Image.substring(i, end);
+      for (int i = 0; i < bytes.length; i += rawChunk) {
+        final end = i + rawChunk > bytes.length ? bytes.length : i + rawChunk;
+        final chunk = base64Encode(Uint8List.sublistView(bytes, i, end));
         await wpClient.evaluateJs(
           '''(function() {
-            var b64 = ${chunk.jsParse};
-            var raw = atob(b64);
+            var raw = atob(${jsonEncode(chunk)});
             var arr = new Uint8Array(raw.length);
             for (var j = 0; j < raw.length; j++) arr[j] = raw.charCodeAt(j);
             window.__wpp_byte_chunks.push(arr);
@@ -346,27 +399,14 @@ class WppChat {
         tryPromise: false,
       );
     } else {
-      // Small file: inject as data URI and convert in one shot
-      String fileData = "data:$mimeType;base64,$base64Image";
+      // Small file: one evaluation, decoded straight into a byte array.
       await wpClient.evaluateJs(
         '''(function() {
-          var dataUri = ${fileData.jsParse};
-          var parts = dataUri.split(',');
-          var mime = parts[0].match(/:(.*?);/)[1];
-          var b64 = parts[1];
-          var byteChars = atob(b64);
-          var byteArrays = [];
-          for (var offset = 0; offset < byteChars.length; offset += 8192) {
-            var slice = byteChars.slice(offset, offset + 8192);
-            var byteNumbers = new Array(slice.length);
-            for (var i = 0; i < slice.length; i++) {
-              byteNumbers[i] = slice.charCodeAt(i);
-            }
-            byteArrays.push(new Uint8Array(byteNumbers));
-          }
-          var blob = new Blob(byteArrays, {type: mime});
+          var raw = atob(${jsonEncode(base64Encode(bytes))});
+          var arr = new Uint8Array(raw.length);
+          for (var i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
           var fname = ${fileName.jsParse} || 'file';
-          window['$blobKey'] = new File([blob], fname, {type: mime});
+          window['$blobKey'] = new File([arr], fname, {type: ${mimeType.jsParse}});
         })();''',
         tryPromise: false,
       );
@@ -381,10 +421,14 @@ class WppChat {
     final resultKey = _uniqueKey('__wpp_send_result');
     final jsTimeoutMs = timeout.inMilliseconds;
 
-    String wrappedSource = '''(function() {
-      window['$resultKey'] = null;
-
-      (async function() {
+    // Awaited through the bridge like a text send, so the answer arrives the
+    // moment it is ready (was a Dart poll every 1-3 s on top of a 1 s page
+    // poll and a fixed 500 ms pause: 2.5 s at least for a tiny picture). The
+    // answer is also kept on window, polled when the bridge loses it.
+    String wrappedSource = '''(async function() {
+      window['$resultKey'] = 'pending';
+      setTimeout(function() { delete window['$resultKey']; }, $jsTimeoutMs + 120000);
+      await (async function() {
         try {
           var fileObj = window['$blobKey'];
           var chatId = ${phone.sendTargetParse};
@@ -507,63 +551,98 @@ class WppChat {
             };
           }
 
+          function sendId(v) {
+            var id = v && (v.id || (v.msg && v.msg.id));
+            return id ? {_serialized: id._serialized || String(id)} : null;
+          }
+
+          // The message shows in the chat (ack 0, clock) as soon as the
+          // upload starts; it is sent only when WhatsApp's server has it
+          // (ack 1+) or the send's own promise says so. Taking the first
+          // sight of it as "sent" reported uploads that later failed.
           while (Date.now() - pollStart < maxPollMs) {
-            await new Promise(function(r) { setTimeout(r, 1000); });
+            await new Promise(function(r) { setTimeout(r, 250); });
             if (sendError) throw new Error(sendError);
+            sentMsg = findSentMsg() || sentMsg;
             if (sendDone) {
               var refused = refusal(sendValue);
               if (refused) throw new Error('WhatsApp refused the file (' + refused + ')');
-              // Look up the actual message from chat.msgs for full details.
-              await new Promise(function(r) { setTimeout(r, 500); });
-              var resolvedMsg = findSentMsg();
-              window['$resultKey'] = JSON.stringify({ok: true, data: resolvedMsg
-                ? buildMsgResult(resolvedMsg)
-                : {ack: 1}});
+              window['$resultKey'] = JSON.stringify({ok: true, data: sentMsg
+                ? buildMsgResult(sentMsg)
+                : {id: sendId(sendValue), ack: 1}});
               return;
             }
-
-            // Check for new fromMe messages in chat
-            sentMsg = findSentMsg();
-            if (sentMsg) {
-              break;
+            if (sentMsg && typeof sentMsg.ack === 'number') {
+              if (sentMsg.ack < 0) {
+                window['$resultKey'] = JSON.stringify({ok: false, error: 'WhatsApp could not send the file (ack ' + sentMsg.ack + ')'});
+                return;
+              }
+              if (sentMsg.ack >= 1) {
+                window['$resultKey'] = JSON.stringify({ok: true, data: buildMsgResult(sentMsg)});
+                return;
+              }
             }
           }
 
-          if (sentMsg && typeof sentMsg.ack === 'number' && sentMsg.ack < 0) {
-            window['$resultKey'] = JSON.stringify({ok: false, error: 'WhatsApp could not send the file (ack ' + sentMsg.ack + ')'});
-          } else if (sentMsg) {
-            window['$resultKey'] = JSON.stringify({ok: true, data: buildMsgResult(sentMsg)});
-          } else {
-            window['$resultKey'] = JSON.stringify({ok: false, error: 'WhatsApp did not confirm the file in time'});
-          }
+          // No answer in time: it may still go (an upload on a slow line).
+          window['$resultKey'] = JSON.stringify({ok: false, pending: true,
+            error: sentMsg ? 'WhatsApp is still uploading the file'
+                           : 'WhatsApp did not confirm the file in time'});
 
         } catch(err) {
           window['$resultKey'] = JSON.stringify({ok: false, error: err ? (err.message || String(err)) : 'Unknown error'});
         }
       })();
-    })();''';
+      return window['$resultKey'];
+    })()''';
 
-    await wpClient.evaluateJs(wrappedSource, tryPromise: false);
-    WhatsappLogger.log("sendFileMessage: send started, polling for result...");
-
-    // Poll Dart-side for the JS result
     final stopwatch = Stopwatch()..start();
-    int pollCount = 0;
+    final limit = timeout + const Duration(seconds: 10);
+    dynamic answer;
+    var answered = false;
+    final call = wpClient
+        .evaluateJs(wrappedSource, methodName: "sendFileMessage")
+        .then((v) => answer = v, onError: (Object e) {
+      WhatsappLogger.log("sendFileMessage bridge error: $e");
+      return null;
+    }).whenComplete(() => answered = true);
+    WhatsappLogger.log("sendFileMessage: send started");
 
     try {
-      while (stopwatch.elapsed < timeout + const Duration(seconds: 10)) {
-        final interval = pollCount < 10
-            ? const Duration(seconds: 1)
-            : const Duration(seconds: 3);
-        await Future.delayed(interval);
-        pollCount++;
+      var missing = 0;
+      while (stopwatch.elapsed < limit) {
+        // The bridge's answer ends the wait at once; the window poll below
+        // is only for a bridge that never answers.
+        const poll = Duration(seconds: 2);
+        await (answered
+            ? Future.delayed(poll)
+            : Future.any([call, Future.delayed(poll)]));
+        dynamic check;
+        if (answered && !_isEmptyResult(answer) && answer != 'pending') {
+          check = answer;
+        } else {
+          if (!wpClient.isConnected()) break;
+          try {
+            check = await wpClient.evaluateJs(
+              'window["$resultKey"]',
+              tryPromise: false,
+            );
+          } catch (_) {
+            check = null;
+          }
+          if (check == 'pending') {
+            missing = 0;
+            continue;
+          }
+          if (_isEmptyResult(check)) {
+            // The marker is gone: the page reloaded under the send. Asked
+            // twice, then given up -- no use polling a page that forgot it.
+            if (++missing >= 2) break;
+            continue;
+          }
+        }
 
-        var check = await wpClient.evaluateJs(
-          'window["$resultKey"]',
-          tryPromise: false,
-        );
-
-        if (check != null && check != 'null' && check.toString().isNotEmpty) {
+        {
           dynamic parsed;
           try {
             parsed = check is String ? jsonDecode(check) : check;
@@ -572,6 +651,7 @@ class WppChat {
           }
 
           if (parsed is Map) {
+            if (parsed['pending'] == true) break;
             if (parsed['ok'] == true) {
               WhatsappLogger.log(
                 "sendFileMessage: sent successfully in "
@@ -609,7 +689,7 @@ class WppChat {
     } finally {
       try {
         await wpClient.evaluateJs(
-          'delete window["$resultKey"]; delete window.__wpp_file_data; delete window["$blobKey"];',
+          'delete window["$resultKey"]; delete window["$blobKey"];',
           tryPromise: false,
         );
       } catch (_) {
@@ -623,13 +703,11 @@ class WppChat {
     required String contactPhone,
     required String contactName,
   }) async {
-    var result = await wpClient.evaluateJs(
+    return _sendSimple(
         '''window.WPP.chat.sendVCardContactMessage(${phone.sendTargetParse}, {
             id: ${contactPhone.phoneParse},
             name: ${contactName.jsParse}
-          });''',
-        methodName: "sendContactCard");
-    return Message.parse(result).firstOrNull;
+          })''', "sendContactCard");
   }
 
   ///send a locationMessage using [sendLocationMessage]
@@ -641,17 +719,14 @@ class WppChat {
     String? address,
     String? url,
   }) async {
-    var result = await wpClient.evaluateJs(
+    return _sendSimple(
         '''window.WPP.chat.sendLocationMessage(${phone.sendTargetParse}, {
               lat: ${lat.jsParse},
               lng: ${long.jsParse},
               name: ${name.jsParse},
               address: ${address.jsParse},
               url: ${url.jsParse},
-            });
-            ''',
-        methodName: "sendLocationMessage");
-    return Message.parse(result).firstOrNull;
+            })''', "sendLocationMessage");
   }
 
   ///Pass phone with correct format in [archive] , and
@@ -939,11 +1014,10 @@ class WppChat {
       {required String phone,
       required String pollName,
       required List<String> pollOptions}) async {
-    var result = await wpClient.evaluateJs(
-      '''window.WPP.chat.sendCreatePollMessage(${phone.phoneParse},${pollName.jsParse},${pollOptions.jsParse});''',
-      methodName: "sendCreatePollMessage",
+    return _sendSimple(
+      '''window.WPP.chat.sendCreatePollMessage(${phone.phoneParse},${pollName.jsParse},${pollOptions.jsParse})''',
+      "sendCreatePollMessage",
     );
-    return Message.parse(result).firstOrNull;
   }
 
   /// [rejectCall] will reject incoming call
@@ -977,13 +1051,11 @@ class WppChat {
     bool multicast = false,
   }) async {
     String? serialized = messageId.serialized;
-    var result = await wpClient.evaluateJs(
+    return _sendSimple(
         '''window.WPP.chat.forwardMessage(${phone.sendTargetParse}, ${serialized.jsParse}, {
             displayCaptionText: $displayCaptionText,
             multicast: $multicast,
-          });''',
-        methodName: "forwardMessage");
-    return Message.parse(result).firstOrNull;
+          })''', "forwardMessage");
   }
 
   /// Edit a message you sent
@@ -1030,16 +1102,15 @@ class WppChat {
     String? textMessage,
     String? jpegThumbnail,
   }) async {
-    var result = await wpClient.evaluateJs(
+    return _sendSimple(
       '''window.WPP.chat.sendCatalogMessage(${phone.sendTargetParse}, ${catalogOwner.phoneParse}, {
             title: ${title.jsParse} || undefined,
             description: ${description.jsParse} || undefined,
             textMessage: ${textMessage.jsParse} || undefined,
             jpegThumbnail: ${jpegThumbnail.jsParse} || undefined
-          });''',
-      methodName: "sendCatalogMessage",
+          })''',
+      "sendCatalogMessage",
     );
-    return Message.parse(result).firstOrNull;
   }
 
   /// Current delivery state of a sent message, see [MessageAck]. Null when
