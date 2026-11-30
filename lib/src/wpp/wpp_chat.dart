@@ -209,6 +209,12 @@ class WppChat {
   /// `replyMessageId` will send a quote message to the given messageId
   /// add `caption` to attach a text with the file
   ///
+  /// `videoAsGif` sends a video the way WhatsApp sends a GIF: it plays by
+  /// itself in the chat, in a loop, with no sound. WhatsApp has no GIF
+  /// message of its own -- a `.gif` file goes as a still picture -- so the
+  /// bytes must be a short MP4 (`fileType: WhatsappFileType.video`). Ignored
+  /// for anything that is not a video.
+  ///
   /// On Windows WebView2, this method bypasses WPP.chat.sendFileMessage
   /// and uses low-level WPP internals because the high-level API has
   /// an internal Promise that hangs due to chat.msgs.on('add') never firing.
@@ -225,6 +231,7 @@ class WppChat {
     bool useTemplate = false,
     bool isViewOnce = false,
     bool audioAsPtt = false,
+    bool videoAsGif = false,
     List<MessageButtons>? buttons,
     Duration timeout = const Duration(seconds: 120),
   }) {
@@ -246,6 +253,7 @@ class WppChat {
               useTemplate: useTemplate,
               isViewOnce: isViewOnce,
               audioAsPtt: audioAsPtt,
+              videoAsGif: videoAsGif,
               buttons: buttons,
               timeout: timeout,
             ))
@@ -268,6 +276,7 @@ class WppChat {
     bool useTemplate = false,
     bool isViewOnce = false,
     bool audioAsPtt = false,
+    bool videoAsGif = false,
     List<MessageButtons>? buttons,
     required Duration timeout,
   }) async {
@@ -285,6 +294,7 @@ class WppChat {
         useTemplate: useTemplate,
         isViewOnce: isViewOnce,
         audioAsPtt: audioAsPtt,
+        videoAsGif: videoAsGif,
         buttons: buttons,
         timeout: timeout,
       );
@@ -314,6 +324,7 @@ class WppChat {
     bool useTemplate = false,
     bool isViewOnce = false,
     bool audioAsPtt = false,
+    bool videoAsGif = false,
     List<MessageButtons>? buttons,
     Duration timeout = const Duration(seconds: 120),
   }) async {
@@ -438,6 +449,7 @@ class WppChat {
           if (chatId.endsWith('@newsletter')) {
             var nlResult = await window.WPP.chat.sendFileMessage(chatId, fileObj, {
               type: ${fileTypeName.jsParse},
+              isGif: (${fileTypeName.jsParse} === 'video' && ${videoAsGif.jsParse}) || undefined,
               caption: captionText || undefined,
               filename: fileObj.name,
               createChat: false
@@ -468,6 +480,9 @@ class WppChat {
           if (fileTypeName === 'document') rawMediaOptions.asDocument = true;
           else if (fileTypeName === 'audio') rawMediaOptions.isPtt = ${audioAsPtt.jsParse};
           else if (fileTypeName === 'image') rawMediaOptions.maxDimension = 1600;
+          // A video that plays as a GIF (wa-js sets the same flag for its
+          // own `isGif` option).
+          else if (fileTypeName === 'video' && ${videoAsGif.jsParse}) rawMediaOptions.isGif = true;
 
           // WhatsApp moved prepRawMedia out of WAWebMediaPrep (wa-js 4.7.1
           // binds it under whatsapp.functions); older wa-js keeps the old

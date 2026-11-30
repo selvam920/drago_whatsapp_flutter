@@ -124,3 +124,7 @@
 * Contact cards, locations, polls, forwards and catalog sends re-inject wa-js first, answer in plain fields and time out instead of hanging.
 * wa-js configuration runs in one evaluation ending with `__dragoConfigured`; the readiness check needs it. A resolve that failed for want of a connection says "offline", not "Not on WhatsApp".
 * A repeated `logout` or `connected` event is dropped; listeners are registered once each even after a half-failed attempt; the link check backs off (up to ~5 min) on a page that keeps not answering.
+
+## 0.3.6
+
+* `sendFileMessage(videoAsGif: true)` sends a video as WhatsApp sends a GIF: it plays by itself in the chat, in a loop, with no sound. WhatsApp has no GIF message of its own (a `.gif` file goes as a still picture), so pass a short MP4 with `fileType: WhatsappFileType.video`. Ignored for anything that is not a video. Works for chats, groups and channels.
